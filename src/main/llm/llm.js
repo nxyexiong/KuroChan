@@ -14,18 +14,31 @@ let _deps = {};
 // ── Registered output stream handlers ─────────────────────────────────────────
 let _onStart = null;
 let _onData  = null;
+let _onFlush = null;
 let _onEnd   = null;
 let _onError = null;
+
+function _streamHandlers() {
+  return {
+    onStart: () => { if (_onStart) _onStart(); },
+    onData:  (chunk) => { if (_onData) _onData(chunk); },
+    onFlush: () => { if (_onFlush) _onFlush(); },
+    onEnd:   (reply) => { if (_onEnd) _onEnd(reply); },
+    onError: (err)   => { if (_onError) _onError(err); },
+  };
+}
 
 /**
  * Register the single public output stream.
  * All calls to input() route output through these handlers.
  */
-function setOutputStream({ onStart, onData, onEnd, onError }) {
+function setOutputStream({ onStart, onData, onFlush, onEnd, onError }) {
   _onStart = onStart || null;
   _onData  = onData  || null;
+  _onFlush = onFlush || null;
   _onEnd   = onEnd   || null;
   _onError = onError || null;
+  if (service && typeof service.setHandlers === 'function') service.setHandlers(_streamHandlers());
 }
 
 function configureLLM(llmConfig, deps) {
@@ -35,6 +48,7 @@ function configureLLM(llmConfig, deps) {
   if (service && typeof service.dispose === 'function') { service.dispose(); }
   service = new CopilotLLMService();
   if (typeof service.setDeps === 'function') service.setDeps(_deps);
+  if (typeof service.setHandlers === 'function') service.setHandlers(_streamHandlers());
   service.configure(llmConfig || {});
 }
 
@@ -54,17 +68,7 @@ function disposeLLM() {
  * @param {string} text
  */
 function input(text) {
-  service.input(text, {
-    onStart: () => { if (_onStart) _onStart(); },
-    onData:  (chunk) => { if (_onData) _onData(chunk); },
-    onEnd:   (reply) => { if (_onEnd) _onEnd(reply); },
-    onError: (err)   => { if (_onError) _onError(err); },
-  });
+  service.input(text, _streamHandlers());
 }
 
-/** Abort the in-flight LLM turn (barge-in). Safe to call when idle. */
-function abort() {
-  if (service && typeof service.abort === 'function') service.abort();
-}
-
-module.exports = { configureLLM, setOutputStream, input, abort, resetCopilotSession, disposeLLM };
+module.exports = { configureLLM, setOutputStream, input, resetCopilotSession, disposeLLM };

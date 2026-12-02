@@ -62,6 +62,12 @@ function createCopilotClient(token, { noGitHubAuth = false } = {}) {
   // process.versions.electron while leaving process.defaultApp unset, which
   // breaks the CLI's commander argv parsing; the --require preload fixes that.
   const env = { ...process.env };
+  // Don't inherit an outer Copilot CLI's env (e.g. launching from a Copilot CLI
+  // terminal): COPILOT_CLI_PATH overrides the bundled @github/copilot and causes
+  // an SDK protocol version mismatch.
+  for (const k of Object.keys(env)) {
+    if (k.toUpperCase().startsWith('COPILOT_')) delete env[k];
+  }
   if (process.versions && process.versions.electron) {
     env.ELECTRON_RUN_AS_NODE = '1';
     const requireFlag = `--require "${CLI_SHIM_PATH}"`;

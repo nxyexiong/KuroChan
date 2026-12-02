@@ -29,6 +29,7 @@ class TTSService {
     this._pitch       = 0;
     this._audioFormat = 'aac';
     this._speaking    = false;
+    this._cancelled   = false; // after stop(): ignore residual push() until next begin()
     this._beginFailed = false;
     /** Generation counter — bumped on every begin()/stop() so a superseded
      *  utterance's async audio callbacks can be ignored via _isCurrent(). */
@@ -62,6 +63,7 @@ class TTSService {
       return;
     }
     this._beginFailed = false;
+    this._cancelled   = false;
     this._gen++;                         // supersede any previous utterance
     this.abort();                        // tear down the old producer
     this._speaking = true;
@@ -73,11 +75,17 @@ class TTSService {
   push(text) {
     if (!text) return;
     if (!this._speaking) {
-      if (this._beginFailed) return;     // already errored this utterance
+      if (this._beginFailed || this._cancelled) return; // errored or cancelled by barge-in
       this.begin();
       if (!this._speaking) return;       // begin failed (e.g. not configured)
     }
     this._pushImpl(text);
+  }
+
+  /** Flush buffered text immediately without ending the utterance. */
+  flush() {
+    if (!this._speaking) return;
+    this._flushImpl();
   }
 
   /** Signal that no more text will be added; finalize synthesis. */
@@ -98,6 +106,7 @@ class TTSService {
     this._gen++;
     this.abort();
     this._speaking    = false;
+    this._cancelled   = true;
     this._beginFailed = false;
     setMouthOpen(0);
     this._send('tts:stop', {});
@@ -138,6 +147,9 @@ class TTSService {
 
   /** Receive an incremental text delta. */
   _pushImpl(text) { throw new Error('TTSService._pushImpl() must be implemented'); }
+
+  /** Optional: flush buffered text mid-utterance (e.g. between multi-output messages). */
+  _flushImpl() {}
 
   /** No more text will arrive; finalize. */
   _endImpl() { throw new Error('TTSService._endImpl() must be implemented'); }

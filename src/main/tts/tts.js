@@ -31,6 +31,7 @@ function setTTSWindow(win)    { return service.setWindow(win); }
 function speak(text)          { return service.speak(text); }
 function beginSpeak()         { return service.begin(); }
 function pushSpeak(text)      { return service.push(text); }
+function flushSpeak()         { return service.flush(); }
 function endSpeak()           { return service.end(); }
 function stopTTS()            { return service.stop(); }
 function handleVolume(volume) { return service.handleVolume(volume); }
@@ -42,4 +43,4 @@ function handleVolume(volume) { return service.handleVolume(volume); }
  */
 function disposeTTS() { return shutdownWorker(); }
 
-module.exports = { configureTTS, speak, beginSpeak, pushSpeak, endSpeak, stopTTS, setTTSWindow, handleVolume, disposeTTS };
+module.exports = { configureTTS, speak, beginSpeak, pushSpeak, flushSpeak, endSpeak, stopTTS, setTTSWindow, handleVolume, disposeTTS };

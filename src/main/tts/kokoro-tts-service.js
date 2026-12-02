@@ -128,6 +128,11 @@ class KokoroTTSService extends TTSService {
     try { _worker.postMessage({ type: 'push', id: this._activeId, text }); } catch { /* ignore */ }
   }
 
+  _flushImpl() {
+    if (this._activeId == null || !_worker) return;
+    try { _worker.postMessage({ type: 'flush', id: this._activeId }); } catch { /* ignore */ }
+  }
+
   _endImpl() {
     if (this._activeId == null || !_worker) return;
     try { _worker.postMessage({ type: 'end', id: this._activeId }); } catch { /* ignore */ }

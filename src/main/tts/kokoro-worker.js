@@ -115,6 +115,10 @@ parentPort.on('message', (msg) => {
     if (!session.aborted && msg.text) {
       try { session.splitter.push(msg.text); } catch { /* ignore */ }
     }
+  } else if (type === 'flush') {
+    if (!session.aborted) {
+      try { session.splitter.flush(); } catch { /* ignore */ } // emit buffered sentence(s) without closing
+    }
   } else if (type === 'end') {
     try { session.splitter.close(); } catch { /* ignore */ } // drains remaining text, ends iteration
   } else if (type === 'abort') {

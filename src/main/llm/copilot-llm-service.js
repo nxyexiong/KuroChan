@@ -3,8 +3,9 @@
  *
  * KuroChan is Copilot-only. This service owns the whole LLM pipeline: it keeps a
  * persistent server-side Copilot session (conversation history lives in the CLI),
- * sends only the latest user message, and streams back ONLY assistant reply text —
- * reasoning and tool activity are intentionally suppressed.
+ * steers with `mode: 'immediate'` (never calling `session.abort()`, which would
+ * cancel running background subagents), and streams ONLY root-agent assistant
+ * reply text — reasoning, tool activity, and sub-agent chatter are suppressed.
  *
  * On-demand: configuring never spawns the CLI; the client/session start lazily and
  * asynchronously on the first message (or a Settings reset). Persistence: the
@@ -13,8 +14,6 @@
  */
 const { approveAll } = require('@github/copilot-sdk');
 const { createCopilotClient } = require('./copilot-auth.js');
-
-const SEND_TIMEOUT_MS = 10 * 60 * 1000; // agentic turns (with tools) can run long
 
 class CopilotLLMService {
   constructor() {
@@ -27,16 +26,25 @@ class CopilotLLMService {
     this._provider        = null; // BYOK ProviderConfig (normalized) or null
     this._client          = null;
     this._session         = null;
+    this._sessionUnsubs   = [];
     this._initPromise     = null;
-    this._callId          = 0;
     this._onSessionId     = null; // (id: string|null) => void — persist to config
-    this._activeCleanup   = null; // unsubscribes the current stream's session handlers
-    this._abortPromise    = null; // in-flight session.abort(), awaited before the next send
+    this._handlers        = {};   // { onStart, onData, onFlush, onEnd, onError }
+    this._pendingSends    = 0;    // user sends awaiting their user.message event
+    this._outputActive    = false;
+    this._streamed        = '';
+    this._msgStreamed     = false;
+    this._needsSep        = false;
   }
 
   /** Inject main-process dependencies (session-id persistence). */
   setDeps(deps = {}) {
     if (typeof deps.onSessionId === 'function') this._onSessionId = deps.onSessionId;
+  }
+
+  /** Register output stream callbacks (also updated on input()). */
+  setHandlers(handlers = {}) {
+    this._handlers = handlers || {};
   }
 
   /**
@@ -103,35 +111,31 @@ class CopilotLLMService {
   }
 
   /**
-   * Send a user message and stream the reply through the handlers. Stale-guarded:
-   * a newer input() supersedes the callbacks of older in-flight requests.
+   * Send (or steer with) a user message using `mode: 'immediate'`. Never calls
+   * `session.abort()`, so background subagents stay alive. Any residual deltas
+   * from an in-flight turn are suppressed until this user message is accepted.
    */
-  input(text, { onStart, onData, onEnd, onError } = {}) {
-    const myId = ++this._callId;
-    let reply = '';
-    if (onStart) onStart();
-    this._send(
-      text,
-      (chunk) => { if (this._callId !== myId) return; reply += chunk; if (onData) onData(chunk); },
-      ()      => { if (this._callId !== myId) return; if (onEnd) onEnd(reply); },
-      (err)   => { if (this._callId !== myId) return; if (onError) onError(err); },
-    );
-  }
-
-  /**
-   * Abort the in-flight turn (barge-in): supersede pending callbacks, immediately
-   * unsubscribe the current stream's session handlers (so its residual deltas
-   * can't bleed into the next turn), and tell the Copilot session to stop
-   * generating server-side. The session stays valid for the next message.
-   */
-  abort() {
-    this._callId++; // stale-guard: in-flight _send callbacks become no-ops
-    if (this._activeCleanup) { try { this._activeCleanup(); } catch { /* ignore */ } this._activeCleanup = null; }
-    const session = this._session;
-    if (session) {
-      try { this._abortPromise = Promise.resolve(session.abort()).catch(() => {}); }
-      catch { /* ignore */ }
+  input(text, handlers) {
+    if (handlers) this._handlers = handlers;
+    if (!text) {
+      if (this._handlers.onError) this._handlers.onError(new Error('No user message to send.'));
+      return;
     }
+
+    this._pendingSends++;
+    this._outputActive = false;
+    this._streamed     = '';
+    this._msgStreamed  = false;
+    this._needsSep     = false;
+
+    this._ensureSession()
+      .then((session) => session.send({ prompt: text, mode: 'immediate' }))
+      .catch((err) => {
+        if (this._pendingSends > 0) this._pendingSends--;
+        if (this._handlers.onError) {
+          this._handlers.onError(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
   }
 
   /** Build the SessionConfig / ResumeSessionConfig shared options. */
@@ -202,7 +206,7 @@ class CopilotLLMService {
         this._sessionId = session.sessionId;
         if (this._onSessionId) { try { this._onSessionId(session.sessionId); } catch { /* ignore */ } }
       }
-      this._session = session;
+      this._attachSession(session);
       return session;
     })();
 
@@ -213,57 +217,101 @@ class CopilotLLMService {
     }
   }
 
+  _startOutput() {
+    this._outputActive = true;
+    this._streamed     = '';
+    this._msgStreamed  = false;
+    this._needsSep     = false;
+    if (this._handlers.onStart) this._handlers.onStart();
+  }
+
+  _emitChunk(chunk) {
+    if (!this._outputActive) this._startOutput();
+    if (this._needsSep && this._streamed && !/\s$/.test(this._streamed)) {
+      this._streamed += '\n';
+      if (this._handlers.onData) this._handlers.onData('\n');
+    }
+    this._needsSep    = false;
+    this._msgStreamed = true;
+    this._streamed   += chunk;
+    if (this._handlers.onData) this._handlers.onData(chunk);
+  }
+
   /**
-   * Stream only assistant reply text for `text`. Reasoning (`assistant.reasoning*`)
-   * and tool events (`tool.*`) are ignored. Completion is signalled by `session.idle`.
+   * Attach persistent listeners to `session` for the root agent's output.
+   * Stays attached across turns and background subagent wake-ups so steering
+   * and subagent completion notifications stream cleanly without `session.abort()`.
    */
-  _send(text, onChunk, onDone, onError) {
-    if (!text) { onError(new Error('No user message to send.')); return; }
+  _attachSession(session) {
+    this._detachSession();
+    this._session = session;
 
-    // A new send supersedes any previous stream: drop its subscriptions now so
-    // its residual deltas don't leak into this turn.
-    if (this._activeCleanup) { try { this._activeCleanup(); } catch { /* ignore */ } this._activeCleanup = null; }
+    const sub = (type, fn) => {
+      const u = session.on(type, fn);
+      if (typeof u === 'function') this._sessionUnsubs.push(u);
+    };
 
-    this._ensureSession().then(async (session) => {
-      // If a previous turn was just aborted, wait for the server to settle it
-      // before sending — otherwise the runtime may merge the two turns.
-      if (this._abortPromise) { try { await this._abortPromise; } catch { /* ignore */ } this._abortPromise = null; }
-
-      let unsub = [];
-      let settled = false;
-      let streamed = '';
-      const cleanup = () => {
-        settled = true;
-        for (const u of unsub) { try { u(); } catch { /* ignore */ } }
-        unsub = [];
-        if (this._activeCleanup === cleanup) this._activeCleanup = null;
-      };
-      this._activeCleanup = cleanup;
-
-      unsub.push(session.on('assistant.message_delta', (e) => {
-        if (e && e.agentId) return;                 // ignore sub-agent chatter
-        const d = e && e.data && e.data.deltaContent;
-        if (d) { streamed += d; onChunk(d); }
-      }));
-      unsub.push(session.on('session.error', (e) => {
-        if (settled) return; cleanup();
-        onError(new Error((e && e.data && e.data.message) || 'Copilot session error'));
-      }));
-
-      // sendAndWait resolves on `session.idle` with the final assistant message.
-      session.sendAndWait(text, SEND_TIMEOUT_MS).then((finalEvt) => {
-        if (settled) return;
-        const full = finalEvt && finalEvt.data && finalEvt.data.content;
-        if (!streamed && full) onChunk(full); // fallback when no deltas were emitted
-        cleanup();
-        onDone();
-      }).catch((err) => {
-        if (settled) return; cleanup();
-        onError(err instanceof Error ? err : new Error(String(err)));
-      });
-    }).catch((err) => {
-      onError(err instanceof Error ? err : new Error(String(err)));
+    sub('user.message', (e) => {
+      if (e && (e.agentId || (e.data && (e.data.source || e.data.isAutopilotContinuation)))) return;
+      if (this._pendingSends > 0) this._pendingSends--;
+      if (this._pendingSends === 0) this._startOutput();
     });
+
+    sub('system.notification', (e) => {
+      if (e && e.agentId) return;
+      // Background agent completed: next assistant reply gets a fresh chat/TTS start.
+      if (this._pendingSends === 0 && !this._msgStreamed) this._outputActive = false;
+    });
+
+    sub('assistant.message_delta', (e) => {
+      if ((e && e.agentId) || this._pendingSends > 0) return;
+      const d = e && e.data && e.data.deltaContent;
+      if (d) this._emitChunk(d);
+    });
+
+    sub('assistant.message', (e) => {
+      if ((e && e.agentId) || this._pendingSends > 0) return;
+      const content = e && e.data && e.data.content;
+      if (!this._msgStreamed && content) this._emitChunk(content);
+      if (this._msgStreamed) {
+        this._msgStreamed = false;
+        this._needsSep    = true;
+        if (this._handlers.onFlush) this._handlers.onFlush();
+      }
+    });
+
+    sub('session.idle', () => {
+      if (this._pendingSends > 0) return;
+      if (this._outputActive) {
+        const reply = this._streamed;
+        this._outputActive = false;
+        this._msgStreamed  = false;
+        this._needsSep     = false;
+        if (this._handlers.onEnd) this._handlers.onEnd(reply);
+      }
+    });
+
+    sub('session.error', (e) => {
+      if (e && e.agentId) return;
+      this._pendingSends = 0;
+      this._outputActive = false;
+      this._msgStreamed  = false;
+      this._needsSep     = false;
+      if (this._handlers.onError) {
+        this._handlers.onError(new Error((e && e.data && e.data.message) || 'Copilot session error'));
+      }
+    });
+  }
+
+  _detachSession() {
+    for (const u of this._sessionUnsubs) { try { u(); } catch { /* ignore */ } }
+    this._sessionUnsubs = [];
+    this._session       = null;
+    this._pendingSends  = 0;
+    this._outputActive  = false;
+    this._streamed      = '';
+    this._msgStreamed   = false;
+    this._needsSep      = false;
   }
 
   /**
@@ -272,7 +320,7 @@ class CopilotLLMService {
    */
   async resetSession() {
     const oldId = this._sessionId;
-    this._session = null;
+    this._detachSession();
     this._initPromise = null;
     if (!this._client && (this._token || this._provider)) {
       try { this._client = this._makeClient(); await this._client.start(); }
@@ -289,7 +337,7 @@ class CopilotLLMService {
   _teardown() {
     const client = this._client;
     this._client = null;
-    this._session = null;
+    this._detachSession();
     this._initPromise = null;
     if (client) { client.stop().catch(() => {}); }
   }
@@ -298,7 +346,7 @@ class CopilotLLMService {
   async dispose() {
     const client = this._client;
     this._client = null;
-    this._session = null;
+    this._detachSession();
     this._initPromise = null;
     if (client) { try { await client.stop(); } catch { /* ignore */ } }
   }

@@ -30,6 +30,7 @@ let _streamEnded  = false;
 let _gain         = null;
 let _nextTime     = 0;
 let _pcmPlaying   = false;
+let _pcmEndTimer  = null;
 let _rate         = 1;
 
 function _getAudioContext() {
@@ -60,6 +61,7 @@ function _flushQueue() {
 
 // ── PCM helpers ────────────────────────────────────────────────────────────
 function _stopPCM() {
+  if (_pcmEndTimer) { clearTimeout(_pcmEndTimer); _pcmEndTimer = null; }
   _nextTime   = 0;
   _pcmPlaying = false;
   _rate       = 1;
@@ -185,7 +187,9 @@ export function initTTSPlayer() {
   backend.onTTSEnd(() => {
     if (_format === 'pcm') {
       const remaining = Math.max(0, _nextTime - ctx.currentTime);
-      setTimeout(() => {
+      if (_pcmEndTimer) clearTimeout(_pcmEndTimer);
+      _pcmEndTimer = setTimeout(() => {
+        _pcmEndTimer = null;
         _stopPlayback();
         backend.ttsVolume(0);
       }, remaining * 1000 + 100);

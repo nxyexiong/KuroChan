@@ -57,6 +57,12 @@ class OpenAITTSService extends TTSService {
     this._drain(false);
   }
 
+  _flushImpl() {
+    const rest = this._buffer.trim();
+    this._buffer = '';
+    if (rest) this._enqueue(rest);
+  }
+
   _endImpl() {
     this._ended = true;
     this._drain(true);

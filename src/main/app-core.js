@@ -22,9 +22,9 @@ const fs   = require('fs');
 const os   = require('os');
 
 // ── Service modules ───────────────────────────────────────────────────────────
-const { configureLLM, setOutputStream, input: llmInput, abort: abortLLM, resetCopilotSession, disposeLLM } = require('./llm/llm.js');
+const { configureLLM, setOutputStream, input: llmInput, resetCopilotSession, disposeLLM } = require('./llm/llm.js');
 const { loginWithDeviceFlow, listCopilotModels } = require('./llm/copilot-auth.js');
-const { configureTTS, beginSpeak, pushSpeak, endSpeak, stopTTS, setTTSWindow, handleVolume, disposeTTS } = require('./tts/tts.js');
+const { configureTTS, beginSpeak, pushSpeak, flushSpeak, endSpeak, stopTTS, setTTSWindow, handleVolume, disposeTTS } = require('./tts/tts.js');
 const { configureSTT, sttAvailable, startListening, stopListening, handleAudioChunk, setSTTWindow, setOnTranscript, setOnSpeechStart } = require('./stt/stt.js');
 const { handleBuiltinChatMessage } = require('./chat/chat.js');
 const { setBuiltinModelWindow } = require('./model/model.js');
@@ -195,6 +195,7 @@ function initServices() {
   setOutputStream({
     onStart: () => { pushEvent('chat:stream:start', {}); beginSpeak(); },
     onData:  (chunk) => { pushEvent('chat:stream:data', { chunk }); pushSpeak(chunk); },
+    onFlush: () => { flushSpeak(); },
     onEnd:   () => { pushEvent('chat:stream:end', {}); endSpeak(); },
     onError: (err) => { pushEvent('chat:stream:error', { message: err.message }); stopTTS(); },
   });
@@ -211,17 +212,15 @@ function configureAllServices(config) {
   // STT (with whisper transcribe function injected)
   configureSTT(config.stt ?? {}, { transcribe: whisperTranscribe });
 
-  // Barge-in: the moment the user starts speaking, abort the in-flight LLM turn
-  // and stop any TTS so KuroChan doesn't talk over them.
+  // Barge-in: the moment the user starts speaking, cancel the current speaking
+  // job without aborting the LLM session (so background subagents stay alive).
   setOnSpeechStart(() => {
-    abortLLM();
     stopTTS();
   });
 
-  // Route STT transcripts directly to LLM (not through chat). Abort any current
-  // turn first so a new spoken message supersedes the previous one.
+  // Route STT transcripts directly to LLM (not through chat). Cancels any
+  // current speaking job and steers the session immediately.
   setOnTranscript((text) => {
-    abortLLM();
     stopTTS();
     llmInput(text);
   });
